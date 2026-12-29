@@ -5,8 +5,9 @@ import (
 	"errors"
 	"math"
 	"path/filepath"
-	"reflect"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"spot-ci-runner/internal/model"
@@ -58,6 +59,50 @@ func (r *rig) phase(n int, d time.Duration, want string) model.Lease {
 		r.t.Fatalf("want one %s, got %+v", want, ls)
 	}
 	return ls[0]
+}
+
+type inventoryOutage struct {
+	*sim.World
+	unavailable atomic.Bool
+}
+
+func (cloud *inventoryOutage) List(ctx context.Context, region, owner string) ([]model.Instance, error) {
+	if cloud.unavailable.Load() {
+		return nil, errors.New("simulated inventory outage")
+	}
+	return cloud.World.List(ctx, region, owner)
+}
+
+func TestRunRetriesInventoryOnTick(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := setup(t)
+		cloud := &inventoryOutage{World: r.World}
+		cloud.unavailable.Store(true)
+		c := New("mine", r.p, cloud, r.World, r.World, r.db)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- c.Run(ctx, time.Minute) }()
+		synctest.Wait()
+
+		c.Update(1, nil, nil)
+		synctest.Wait()
+		if r.Quotes.Load() != 0 {
+			t.Fatal("controller requested capacity while inventory was unavailable")
+		}
+		cloud.unavailable.Store(false)
+		// Advance precisely one ticker interval on the synctest clock.
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run returned %v, want cancellation", err)
+		}
+		leases, err := r.db.Load(r.p.Name)
+		if err != nil || len(leases) != 1 || leases[0].Phase != model.Booting || len(r.Requests) != 1 {
+			t.Fatalf("tick did not recover purchase: leases=%v requests=%v err=%v", leases, r.Requests, err)
+		}
+	})
 }
 
 func TestFallbackReuseAndRelease(t *testing.T) {
@@ -113,8 +158,15 @@ func TestUnknownCreateReconcilesOrRetriesIdentically(t *testing.T) {
 			}
 		} else {
 			r.phase(1, time.Second, model.Booting)
-			if len(r.Requests) != 2 || !reflect.DeepEqual(r.Requests[0], r.Requests[1]) {
-				t.Fatal(r.Requests)
+			if len(r.Requests) != 2 {
+				t.Fatalf("got %d create requests, want 2", len(r.Requests))
+			}
+			// A JSON round trip can change time.Local to time.UTC for the same instant.
+			first, retry := r.Requests[0], r.Requests[1]
+			first.Expires = first.Expires.UTC()
+			retry.Expires = retry.Expires.UTC()
+			if first != retry {
+				t.Fatalf("create request changed on retry: first=%+v retry=%+v", first, retry)
 			}
 		}
 	}
