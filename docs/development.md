@@ -13,6 +13,22 @@ make docs-check
 
 [Makefile](../Makefile) 优先使用项目中的 `.local/go/bin/go`，否则使用 PATH 中的 Go。可通过 `make GO=/path/to/go test` 指定工具链。构建产物使用纯 Go SQLite，部署时无需另装数据库服务。
 
+## 持续集成
+
+每次创建或更新 PR、推送到 main，或在 GitHub Actions 手动触发 [CI](../.github/workflows/verify.yml) 时，GitHub 托管的 Ubuntu Runner 会执行一个 `verify` 作业，限时 15 分钟。同一 PR 的新运行会取消旧运行。工作流只有仓库内容读取权限，无需云凭据，不会申请实例或发布产物。
+
+作业检查 Git 历史中的凭据、Go 格式、Shell 脚本、工作流、模块一致性和静态分析结果。全量测试包含文档检查和控制器集成测试，启用竞态检测，按跨包统计的 Go 语句总覆盖率执行 75% 门槛。最后运行离线演练和 govulncheck。工具下载和漏洞库查询需要联网。
+
+本地可用以下命令复现测试和覆盖率统计。将 Go 加入 PATH 后，在仓库根目录执行。
+
+```sh
+profile=$(mktemp)
+go test -race -count=1 -coverpkg=spot-ci-runner/... -coverprofile="$profile" ./...
+go tool cover -func="$profile"
+rm -f "$profile"
+make demo
+```
+
 ## 从问题定位到代码
 
 | 变更范围 | 入口 | 重点核对 |

@@ -88,7 +88,9 @@ func execute(ctx context.Context, args []string) error {
 		providers[p.Provider] = b
 	}
 	if cmd == "run" {
-		return serve(ctx, cfg, providers)
+		return serve(ctx, cfg, providers, func(ctx context.Context, cfg gh.Config, name string, capacity int) (githubListener, error) {
+			return gh.New(ctx, cfg, name, capacity)
+		})
 	}
 	var errs []error
 	for _, p := range cfg.Pools {
@@ -128,6 +130,13 @@ type backend struct {
 	guest scheduler.Guest
 }
 
+type githubListener interface {
+	scheduler.Registry
+	Run(context.Context, func(int, []string, []string)) error
+}
+
+type openGitHub func(context.Context, gh.Config, string, int) (githubListener, error)
+
 func connect(provider string) (backend, error) {
 	switch provider {
 	case "tencent":
@@ -156,7 +165,7 @@ func connect(provider string) (backend, error) {
 	return backend{}, fmt.Errorf("unknown provider %q", provider)
 }
 
-func serve(ctx context.Context, cfg config.Config, providers map[string]backend) error {
+func serve(ctx context.Context, cfg config.Config, providers map[string]backend, open openGitHub) error {
 	db, err := store.Open(cfg.Database)
 	if err != nil {
 		return err
@@ -183,7 +192,7 @@ func serve(ctx context.Context, cfg config.Config, providers map[string]backend)
 		}
 		registry := &connection{}
 		c := scheduler.New(cfg.Owner, p.Pool, b.cloud, b.guest, registry, db)
-		wg.Go(func() { done <- registry.listen(ctx, p, c) })
+		wg.Go(func() { done <- registry.listen(ctx, p, c, open) })
 		wg.Go(func() { done <- c.Run(ctx, cfg.Interval) })
 	}
 	err = <-done
@@ -193,29 +202,31 @@ func serve(ctx context.Context, cfg config.Config, providers map[string]backend)
 }
 
 // A temporarily unavailable GitHub repository must not block cleanup or other pools.
-type connection struct{ api atomic.Pointer[gh.Client] }
+type connection struct {
+	api atomic.Pointer[githubListener]
+}
 
 var disconnected = errors.New("GitHub unavailable")
 
 func (r *connection) JIT(ctx context.Context, name string) (string, error) {
 	if client := r.api.Load(); client != nil {
-		return client.JIT(ctx, name)
+		return (*client).JIT(ctx, name)
 	}
 	return "", disconnected
 }
 func (r *connection) Remove(ctx context.Context, name string) error {
 	if client := r.api.Load(); client != nil {
-		return client.Remove(ctx, name)
+		return (*client).Remove(ctx, name)
 	}
 	return disconnected
 }
-func (r *connection) listen(ctx context.Context, p config.Pool, c *scheduler.Controller) error {
+func (r *connection) listen(ctx context.Context, p config.Pool, c *scheduler.Controller, open openGitHub) error {
 	for ctx.Err() == nil {
 		attempt, cancel := context.WithTimeout(ctx, time.Minute)
-		client, err := gh.New(attempt, p.GitHub, p.Name, p.RunnerCapacity())
+		client, err := open(attempt, p.GitHub, p.Name, p.RunnerCapacity())
 		cancel()
 		if err == nil {
-			r.api.Store(client)
+			r.api.Store(&client)
 			return client.Run(ctx, c.Update)
 		}
 		slog.Error("GitHub initialization failed, retry in 30s", "pool", p.Name, "error", err)

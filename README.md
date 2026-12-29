@@ -2,6 +2,8 @@
 
 # spot-ci-runner
 
+[![CI](https://github.com/WentianBu/spot-ci-runner/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/WentianBu/spot-ci-runner/actions/workflows/verify.yml)
+
 给可信的私有仓库按需启动 GitHub Actions Runner。在家庭服务器或 PVE 虚拟机上运行一个 Go 程序，用 YAML 配置资源池，用本地 SQLite 保存租约。控制器通过出站连接监听 GitHub 并管理云主机，无需前置 Job、Webhook、入站 SSH 或 Kubernetes。
 
 每个池选择腾讯云 CVM 或阿里云 ECS，在同一云内跨地域询价、择低购买、缺货换型。可以让多个仓库各用自己的池，也可以给互相信任的仓库共享组织级池。**实例可复用，Runner 每个任务重新注册。**

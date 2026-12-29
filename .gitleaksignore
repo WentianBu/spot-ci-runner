@@ -1,0 +1,2 @@
+# Mock GitHub server builds a synthetic JWT with a literal ".test" suffix.
+4c9e7ff69f36e298c9cf39c5095a91b1b7399249:internal/gh/client_test.go:generic-api-key:267

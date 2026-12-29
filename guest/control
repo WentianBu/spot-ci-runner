@@ -205,8 +205,9 @@ HASHES
         select_slot "$slot"
         version=$(timeout 2s runuser -u "$account" -- "${docker[@]}" version --format '{{.Server.Version}}') ||
             die 'runner account cannot access Docker'
-        [[ $version =~ ^[1-9][0-9]*[.] ]] && (( ${version%%.*} >= 25 )) ||
+        if [[ ! $version =~ ^[1-9][0-9]*[.] ]] || (( ${version%%.*} < 25 )); then
             die 'Docker server version must be at least 25'
+        fi
     done
     timeout 2s "${docker[@]}" image inspect clickhouse/clickhouse-server:26.8 >/dev/null ||
         die 'ClickHouse 26.8 image is unavailable'
