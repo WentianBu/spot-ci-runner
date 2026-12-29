@@ -5,7 +5,6 @@ import (
 	"errors"
 	"math"
 	"path/filepath"
-	"reflect"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -159,8 +158,15 @@ func TestUnknownCreateReconcilesOrRetriesIdentically(t *testing.T) {
 			}
 		} else {
 			r.phase(1, time.Second, model.Booting)
-			if len(r.Requests) != 2 || !reflect.DeepEqual(r.Requests[0], r.Requests[1]) {
-				t.Fatal(r.Requests)
+			if len(r.Requests) != 2 {
+				t.Fatalf("got %d create requests, want 2", len(r.Requests))
+			}
+			// A JSON round trip can change time.Local to time.UTC for the same instant.
+			first, retry := r.Requests[0], r.Requests[1]
+			first.Expires = first.Expires.UTC()
+			retry.Expires = retry.Expires.UTC()
+			if first != retry {
+				t.Fatalf("create request changed on retry: first=%+v retry=%+v", first, retry)
 			}
 		}
 	}
