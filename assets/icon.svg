@@ -1,4 +1,23 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#2563eb"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="26" font-weight="600" fill="#ffffff">SC</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>spot-ci-runner</title>
+  <rect width="256" height="256" rx="56" fill="#0B1429"/>
+  <g transform="translate(128 128) scale(0.9) translate(-128 -128)">
+    <g transform="translate(5 -15)">
+      <circle cx="61" cy="136" r="10" fill="#FF9E16"/>
+      <path fill="#10D4B2" d="M48 91C71 80 94 76 114 76C142 76 157 87 178 87L174 92C149 87 136 96 108 92C84 89 68 87 48 91Z"/>
+      <path fill="#9DFFDF" fill-rule="evenodd" d="
+        M69 63C91 52 134 48 158 61C169 67 174 73 181 78
+        C194 75 204 80 217 91C222 95 218 104 207 107
+        C194 111 188 108 184 128C202 121 219 117 228 121
+        C237 125 232 134 222 134C202 134 195 137 179 146
+        C159 157 141 163 120 160C111 172 99 177 81 177
+        C69 177 63 177 54 181C46 184 42 178 48 172C55 164 63 159 75 159C70 134 92 116 126 113
+        C152 111 159 105 171 86C149 75 94 60 69 63Z
+        M134 136C148 122 160 114 168 112C170 111.5 171 113 169 115
+        C157 126 148 137 137 151Q134 155 130 151L117 138
+        C112 133 121 126 126 129Z"/>
+      <circle cx="199" cy="91" r="4.4" fill="#0B1429"/>
+    </g>
+    <path transform="translate(47 174) rotate(-7) scale(0.94) translate(-61 -172)" fill="#10D4B2" d="M45 222C20 222 20 191 39 189C43 166 76 165 85 186C97 179 111 185 113 196C136 197 165 190 195 172C168 202 114 222 66 222C45 222 45 195 62 194C69 194 75 199 74 205C71 198 59 200 60 208C61 219 83 212 82 199C79 172 35 180 39 208Q40 216 48 222Z"/>
+  </g>
 </svg>

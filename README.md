@@ -1,4 +1,4 @@
-<img src="assets/icon.svg" width="56" height="56" alt="">
+<img src="assets/icon.svg" width="88" height="88" alt="spot-ci-runner">
 
 # spot-ci-runner
 
