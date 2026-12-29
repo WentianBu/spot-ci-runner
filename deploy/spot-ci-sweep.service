@@ -1,0 +1,14 @@
+[Unit]
+Description=Release expired Spot CI leases
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+EnvironmentFile=/etc/spot-ci/sweep.env
+ExecStart=/usr/local/bin/spot-ci sweep -config /etc/spot-ci/config.yaml -apply
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes

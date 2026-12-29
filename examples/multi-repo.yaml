@@ -1,0 +1,32 @@
+owner: home-ci
+pools:
+  - &base
+    name: project-a
+    provider: tencent
+    github:
+      url: https://github.com/example/project-a
+      token_env: PROJECT_A_PAT
+    max_instances: 2
+    idle_timeout: 10m
+    instance_types: [SA9.2XLARGE16, SA5.2XLARGE16]
+    pricing: {max_hourly_price: 1.0}
+    system_disk: {type: CLOUD_BSSD, size_gb: 100}
+    regions:
+      - name: ap-hongkong
+        image_id: img-replace
+        vpc_id: vpc-replace
+        security_group_id: sg-replace
+        subnets: {ap-hongkong-2: subnet-replace}
+  - <<: *base
+    name: project-b
+    github:
+      url: https://github.com/example/project-b
+      token_env: PROJECT_B_PAT
+    max_instances: 1
+    idle_timeout: 0s
+  - <<: *base
+    name: trusted-team
+    github:
+      url: https://github.com/example
+      group: trusted-repositories
+      token_env: ORGANIZATION_PAT

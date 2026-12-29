@@ -1,0 +1,45 @@
+# Local tooling, deployment scratch space and builds
+/.local/
+/dist/
+/spot-ci
+
+# Deployment configuration and environment files
+config.yaml
+config.yml
+config.*.yaml
+config.*.yml
+!config.example.yaml
+!config.example.yml
+config.yaml.*
+config.yml.*
+.env
+.envrc
+.env.*
+*.env
+*.env.*
+!.env.example
+!*.env.example
+
+# Controller state, backups and logs
+*.db
+*.db-*
+*.db.*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.log
+*.bak
+*~
+
+# Private keys and credentials
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa
+id_ed25519
+id_ecdsa
+*.seal-id
+
+.DS_Store

@@ -1,0 +1,24 @@
+[Unit]
+Description=Spot CI GitHub runner autoscaler
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=spot-ci
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/spot-ci
+EnvironmentFile=/etc/spot-ci/controller.env
+ExecStartPre=/usr/local/bin/spot-ci check -config /etc/spot-ci/config.yaml
+ExecStart=/usr/local/bin/spot-ci run -config /etc/spot-ci/config.yaml
+Restart=on-failure
+RestartSec=20
+TimeoutStopSec=90
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

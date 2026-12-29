@@ -1,0 +1,192 @@
+#!/bin/bash
+set -euo pipefail
+set +x
+shopt -s nullglob dotglob
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+umask 077
+
+usage() {
+    cat <<'HELP'
+Usage: seal-runner-maker [--check | --seal-and-poweroff]
+
+Deploy only on the verified runner-maker. As root on that machine, bind
+the guard to its current ConfigDrive instance ID before the first check:
+
+    umask 077
+    cloud-init query instance_id | sha256sum | cut -d ' ' -f 1 > /etc/spot-ci-runner/runner-maker.seal-id
+
+--check runs the preflight without changing the machine.
+--seal-and-poweroff removes mother-instance credentials and identity, then
+powers off. Before using it, pause dispatch and verify recovery through the
+cloud console or TAT. After a cleanup error, use that recovery channel.
+HELP
+}
+
+fail() {
+    printf 'seal-runner-maker: %s\n' "$1" >&2
+    exit 1
+}
+
+case "$#:${1:-}" in
+    0:|1:--help|1:-h) usage; exit 0 ;;
+    1:--check|1:--seal-and-poweroff) ;;
+    *) usage >&2; exit 2 ;;
+esac
+
+[[ $EUID == 0 ]] || fail 'root required'
+stage=preflight
+trap 'fail "$stage failed"' ERR
+
+guard=/etc/spot-ci-runner/runner-maker.seal-id
+lock=/run/spot-ci-runner/.lock
+runtime=/run/spot-ci-runner
+jobs=/var/lib/spot-ci-runner/jobs
+image=clickhouse/clickhouse-server:26.8
+digest=clickhouse/clickhouse-server@sha256:4a435aa6aa3ef2b836a9d55196a0e85f22a113627ecc0f056e283d575ae9ccc4
+engine_id=/var/lib/docker/engine-id
+netplan=/etc/netplan/50-cloud-init.yaml
+docker_cmd=(docker --host unix:///run/docker.sock)
+
+for program in cloud-init cloud-id cut docker flock getent grep id pgrep readlink rm sha256sum sshd stat sync systemctl usermod; do
+    command -v "$program" >/dev/null || fail "missing required command: $program"
+done
+
+[[ -d /etc/spot-ci-runner && ! -L /etc/spot-ci-runner &&
+   $(stat -c '%u:%a' /etc/spot-ci-runner) == 0:755 &&
+   -f $guard && ! -L $guard && $(stat -c '%u:%a:%h' "$guard") == 0:600:1 ]] ||
+    fail 'root-only mother-instance guard unavailable'
+expected=$(<"$guard")
+actual=$(cloud-init query instance_id 2>/dev/null | sha256sum | cut -d ' ' -f 1)
+[[ $expected =~ ^[a-f0-9]{64}$ && $actual == "$expected" ]] ||
+    fail 'mother-instance guard mismatch'
+unset expected actual
+
+# Use the same lock inode as guest/control. Open read-only to keep --check read-only.
+[[ -d $runtime && ! -L $runtime && $(stat -c '%u:%a' "$runtime") == 0:700 &&
+   -f $lock && ! -L $lock && $(stat -c '%u:%a:%h' "$lock") == 0:600:1 ]] ||
+    fail 'runner lock unavailable'
+exec 9<"$lock"
+flock -n 9 || fail 'runner control operation in progress'
+
+[[ -d $jobs && ! -L $jobs && -f /etc/spot-ci-runner/trusted-four-slot ]] ||
+    fail 'trusted four-slot guest unavailable'
+job_entries=("$jobs"/*)
+run_entries=("$runtime"/*)
+[[ ${#job_entries[@]} == 0 && ${#run_entries[@]} == 1 && ${run_entries[0]} == "$lock" ]] ||
+    fail 'runner state is occupied'
+
+for slot in {1..4}; do
+    unit=spot-ci-runner@$slot.service
+    account=spot-ci-runner-$slot
+    uid=$(id -u "$account")
+    [[ $uid != 0 &&
+       $(systemctl show --property=LoadState --value "$unit") == loaded &&
+       $(systemctl show --property=ActiveState --value "$unit") == inactive &&
+       $(systemctl show --property=MainPID --value "$unit") == 0 ]] ||
+        fail "runner slot $slot is unavailable or active"
+    for selector in --uid --euid; do
+        status=0
+        pgrep "$selector" "$uid" >/dev/null || status=$?
+        [[ $status == 1 ]] || fail "runner slot $slot has processes or cannot be inspected"
+    done
+done
+
+for executable in /usr/bin/google-chrome /opt/stock-ci/{python/bin/python3,go/bin/go,node/bin/node,rust/bin/rustc,rust/bin/cargo,pg18/usr/lib/postgresql/18/bin/initdb} \
+    /opt/spot-ci-runner/seed/bin/Runner.Listener /usr/local/libexec/spot-ci-runner/{control,run,job-started.sh}; do
+    [[ -x $executable ]] || fail "missing executable: $executable"
+done
+for marker in /opt/stock-ci/toolcache/{go/1.26.0,node/22.24.0}/x64.complete; do
+    [[ -f $marker ]] || fail "missing tool cache marker: $marker"
+done
+wheels=(/opt/stock-data-ci-wheelhouse/*.whl)
+(( ${#wheels[@]} > 0 )) || fail 'offline wheelhouse is empty'
+
+[[ $(cloud-init status) == 'status: done' && $(cloud-id) == configdrive ]] ||
+    fail 'cloud-init has not completed with ConfigDrive'
+for unit in tat_agent.service docker.service cloud-init-local.service; do
+    systemctl is-enabled --quiet "$unit" || fail "$unit is not enabled"
+    systemctl is-active --quiet "$unit" || fail "$unit is not active"
+done
+[[ -f $netplan && ! -L $netplan ]] || fail 'generated netplan configuration missing'
+grep -Eqi 'generated.*(datasource|cloud-init)' "$netplan" ||
+    fail 'netplan configuration lacks a cloud-init generation marker'
+[[ -d /var/lib/cloud/seed && ! -L /var/lib/cloud/seed ]] || fail 'unexpected cloud-init seed path'
+local_seeds=(/var/lib/cloud/seed/*)
+(( ${#local_seeds[@]} == 0 )) || fail 'persistent cloud-init seed needs inspection'
+
+[[ ${DOCKER_HOST:-} == '' && ${DOCKER_CONTEXT:-} == '' ]] ||
+    fail 'clear Docker connection overrides before sealing'
+[[ $("${docker_cmd[@]}" info --format '{{.DockerRootDir}}') == /var/lib/docker ]] ||
+    fail 'unexpected Docker data root'
+[[ -d /var/lib/docker && ! -L /var/lib/docker && -f $engine_id && ! -L $engine_id ]] ||
+    fail 'unexpected Docker Engine ID path'
+containers=$("${docker_cmd[@]}" container ls --all --quiet)
+volumes=$("${docker_cmd[@]}" volume ls --quiet)
+[[ -z $containers && -z $volumes ]] || fail 'Docker has containers or volumes'
+repo_digests=$("${docker_cmd[@]}" image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$image")
+grep -Fxq -- "$digest" <<<"$repo_digests" || fail 'expected ClickHouse image digest unavailable'
+
+for account in root ubuntu; do
+    passwd_entry=$(getent passwd "$account")
+    IFS=: read -r _ _ _ _ _ home _ <<<"$passwd_entry"
+    case "$account:$home" in root:/root|ubuntu:/home/ubuntu) ;; *) fail 'unexpected account home' ;; esac
+    [[ -d $home && ! -L $home && ! -L $home/.ssh ]] || fail 'unexpected SSH credential path'
+    ssh_settings=$(sshd -T -C "user=$account,host=localhost,addr=127.0.0.1")
+    for setting in 'authorizedkeysfile .ssh/authorized_keys .ssh/authorized_keys2' \
+        'authorizedkeyscommand none' 'trustedusercakeys none' 'authorizedprincipalsfile none' 'authorizedprincipalscommand none'; do
+        grep -Fxq -- "$setting" <<<"$ssh_settings" || fail 'unexpected SSH authorization configuration'
+    done
+    for entry in "$home/.ssh/"*; do
+        case ${entry##*/} in authorized_keys|authorized_keys2|known_hosts|known_hosts.old) ;; *)
+            fail 'unexpected user SSH file needs inspection' ;;
+        esac
+        [[ -f $entry && ! -L $entry ]] || fail 'unexpected SSH file type'
+    done
+    while IFS=' ' read -r setting key; do
+        [[ $setting == hostkey ]] || continue
+        case "$key" in /etc/ssh/ssh_host_rsa_key|/etc/ssh/ssh_host_ecdsa_key|/etc/ssh/ssh_host_ed25519_key) ;; *)
+            fail 'unexpected SSH host key configuration' ;;
+        esac
+    done <<<"$ssh_settings"
+done
+[[ ! -L /etc/shadow && $(stat -c '%u:%h' /etc/shadow) == 0:1 && ! -L /etc/shadow- ]] ||
+    fail 'unexpected system password file path'
+[[ -L /var/lib/dbus/machine-id && $(readlink -f /var/lib/dbus/machine-id) == /etc/machine-id ||
+   ! -e /var/lib/dbus/machine-id && ! -L /var/lib/dbus/machine-id ]] ||
+    fail 'unexpected separate D-Bus machine identity'
+
+if [[ $1 == --check ]]; then
+    printf 'Preflight passed. No changes made.\n'
+    exit 0
+fi
+
+stage='Docker shutdown'
+systemctl stop docker.socket docker.service containerd.service
+for unit in docker.socket docker.service containerd.service; do
+    [[ $(systemctl show --property=ActiveState --value "$unit") == inactive ]] ||
+        fail "$unit did not stop"
+done
+rm -- "$engine_id"
+
+# Keep the current SSH daemon and live network up while removing disk identity.
+stage='cloud-init cleanup'
+cloud-init clean --logs --machine-id --configs network
+[[ ! -e $netplan && ! -L $netplan && ! -e /var/lib/cloud/instance && ! -L /var/lib/cloud/instance &&
+   $(</etc/machine-id) == uninitialized ]] ||
+    fail 'cloud-init did not reset network configuration and machine identity'
+stage='account and SSH credential cleanup'
+for account in root ubuntu; do
+    # Replace the old hash with a locked field.
+    usermod --password '!' "$account"
+done
+# usermod's previous shadow file can retain an old password hash.
+rm -f -- /etc/shadow-
+rm -f -- /root/.ssh/authorized_keys{,2} /home/ubuntu/.ssh/authorized_keys{,2}
+for key in /etc/ssh/ssh_host_{rsa,ecdsa,ed25519}_key; do
+    rm -f -- "$key" "$key.pub" "$key-cert.pub"
+done
+rm -- "$guard"
+stage=poweroff
+sync
+printf 'Seal cleanup complete. Powering off.\n'
+systemctl poweroff

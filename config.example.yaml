@@ -1,0 +1,31 @@
+# 同一云账号内唯一，首次部署后保持不变。
+owner: home-ci
+database: spot-ci.db
+interval: 15s
+pools:
+  - name: rust-ci
+    provider: tencent
+    github:
+      url: https://github.com/example/project-a
+      token_env: GITHUB_TOKEN
+    min_instances: 0
+    max_instances: 3
+    # runners_per_instance: 4 # 四槽镜像需要同时将 max_instances 改为 1
+    idle_timeout: 10m
+    startup_timeout: 5m
+    max_lifetime: 3h
+    instance_types: [SA9.2XLARGE16, SA5.2XLARGE16]
+    pricing: {market: spot, strategy: lowest_price, max_hourly_price: 1.0}
+    system_disk: {type: CLOUD_BSSD, size_gb: 100}
+    bandwidth_mbps: 0 # 使用带公网出口的子网
+    regions:
+      - name: ap-hongkong
+        image_id: img-replacehk
+        vpc_id: vpc-replacehk
+        security_group_id: sg-replacehk
+        subnets: {ap-hongkong-2: subnet-replacehk}
+      - name: ap-singapore
+        image_id: img-replacesg
+        vpc_id: vpc-replacesg
+        security_group_id: sg-replacesg
+        subnets: {ap-singapore-3: subnet-replacesg}

@@ -1,0 +1,15 @@
+name: Spot CI smoke test
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: rust-ci
+    timeout-minutes: 5
+    steps:
+      - name: Check the runner
+        run: |
+          id
+          uname -m
+          git --version
+          echo "Runner name is $RUNNER_NAME"

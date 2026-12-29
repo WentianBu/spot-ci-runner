@@ -1,0 +1,13 @@
+#!/bin/bash
+set +x
+set -euo pipefail
+umask 077
+
+[[ $EUID != 0 ]]
+ACTIONS_RUNNER_INPUT_JITCONFIG=$(<"${CREDENTIALS_DIRECTORY:?}/jit")
+[[ -n $ACTIONS_RUNNER_INPUT_JITCONFIG ]]
+export ACTIONS_RUNNER_INPUT_JITCONFIG
+
+# Invoking the listener directly preserves its exit code. run.sh can turn
+# terminal failures into a zero exit code or relaunch the listener.
+exec ./bin/Runner.Listener run --startuptype service

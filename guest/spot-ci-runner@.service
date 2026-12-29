@@ -1,0 +1,35 @@
+[Unit]
+Description=Ephemeral GitHub Actions runner %i
+
+[Service]
+Type=exec
+RemainAfterExit=yes
+User=spot-ci-runner
+Group=spot-ci-runner
+WorkingDirectory=/var/lib/spot-ci-runner/jobs/%i/runner
+ExecStart=/usr/local/libexec/spot-ci-runner/run
+LoadCredential=jit:/run/spot-ci-runner/%i/jit
+Environment=HOME=/var/lib/spot-ci-runner/jobs/%i/home
+Environment=XDG_CACHE_HOME=/var/cache/spot-ci-runner
+Environment=SPOT_CI_RUNNER_STATE=/var/lib/spot-ci-runner/jobs/%i/state
+Environment=ACTIONS_RUNNER_HOOK_JOB_STARTED=/usr/local/libexec/spot-ci-runner/job-started.sh
+UMask=0077
+StandardInput=null
+StandardOutput=null
+StandardError=null
+LimitCORE=0
+Restart=no
+TimeoutStartSec=10s
+TimeoutStopSec=10s
+KillMode=control-group
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateIPC=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+TemporaryFileSystem=/dev/shm:rw,nosuid,nodev,mode=1777
+ReadWritePaths=/var/lib/spot-ci-runner/jobs/%i /var/cache/spot-ci-runner

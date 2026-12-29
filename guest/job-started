@@ -1,0 +1,5 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+: > "${SPOT_CI_RUNNER_STATE:?}/job-started"

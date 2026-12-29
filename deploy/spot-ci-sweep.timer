@@ -1,0 +1,11 @@
+[Unit]
+Description=Check expired Spot CI cloud leases every five minutes
+
+[Timer]
+OnCalendar=*:0/5
+Persistent=true
+RandomizedDelaySec=15
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,384 @@
+#!/bin/bash
+set +x
+set -euo pipefail
+shopt -s nullglob
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+umask 077
+
+# Only fixed failure messages and protocol receipts go back to the cloud agent.
+exec 3>&2 2>/dev/null
+die() {
+    printf 'spot-ci-runner: %s\n' "$1" >&3
+    exit 1
+}
+
+state_dir=/var/lib/spot-ci-runner/jobs
+runtime_dir=/run/spot-ci-runner
+cache_dir=/var/cache/spot-ci-runner
+seed=/opt/spot-ci-runner/seed
+account=spot-ci-runner
+trusted=false
+capacity=1
+tool_seed=/opt/stock-ci/toolcache
+if [[ -f /etc/spot-ci-runner/trusted-four-slot ]]; then
+    trusted=true
+    capacity=4
+fi
+stage=initialization
+trap 'die "$stage failed"' ERR
+
+[[ $EUID == 0 ]] || die 'root required'
+[[ -d $state_dir && ! -L $state_dir && -d $runtime_dir && ! -L $runtime_dir ]] ||
+    die 'guest state directories unavailable'
+stage=lock
+exec 9>"$runtime_dir/.lock"
+if $trusted; then
+    flock -w 25 9
+else
+    flock -w 3 9
+fi
+
+operation=${1:-}
+if [[ $operation == ready || $operation == capacity ]]; then
+    [[ $# == 1 ]] || die 'invalid arguments'
+else
+    name=${2:-}
+    [[ $# == 2 && $name =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$ ]] || die 'invalid runner name'
+    if ! $trusted; then
+        job=$state_dir/$name
+        runtime=$runtime_dir/$name
+        unit=spot-ci-runner@$name.service
+    fi
+fi
+
+check_account() {
+    stage='runner account check'
+    runner_uid=$(id -u "$account")
+    [[ $runner_uid != 0 && $(id -gn "$account") == "$account" ]] ||
+        die 'dedicated runner user and group required'
+    local groups
+    groups=$(id -Gn "$account")
+    if $trusted; then
+        [[ $groups == "$account docker" ]] || die 'dedicated runner and docker groups required'
+    else
+        [[ $groups == "$account" ]] || die 'dedicated runner group required'
+    fi
+}
+
+check_no_processes() {
+    stage='runner process check'
+    local selector result
+    for selector in --uid --euid; do
+        result=0
+        pgrep "$selector" "$runner_uid" >/dev/null || result=$?
+        case $result in
+            0) die 'runner account still has processes' ;;
+            1) ;;
+            *) die 'cannot inspect runner processes' ;;
+        esac
+    done
+}
+
+check_idle() {
+    # State paths and their parents are root-owned. Include hidden entries to
+    # detect leftovers from incomplete cleanup or guest preparation.
+    shopt -s dotglob
+    local jobs=("$state_dir"/*) entries=("$runtime_dir"/*)
+    shopt -u dotglob
+    [[ ${#jobs[@]} == 0 && ${#entries[@]} == 1 && ${entries[0]} == "$runtime_dir/.lock" ]] ||
+        die 'guest slot is occupied'
+    if $trusted; then
+        local slot
+        for slot in {1..4}; do
+            select_slot "$slot"
+            check_slot_idle
+        done
+    else
+        check_account
+        check_no_processes
+    fi
+}
+
+select_slot() {
+    account=spot-ci-runner-$1
+    job=$state_dir/$1
+    runtime=$runtime_dir/$1
+    unit=spot-ci-runner@$1.service
+}
+
+find_slot() {
+    local slot
+    for slot in {1..4}; do
+        select_slot "$slot"
+        if [[ -f $job/name && ! -L $job/name && $(<"$job/name") == "$name" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+check_slot_idle() {
+    check_account
+    check_no_processes
+    stage='slot state check'
+    [[ ! -e $job && ! -L $job && ! -e $runtime && ! -L $runtime ]] ||
+        die 'guest slot is occupied'
+    [[ $(systemctl show --property=ActiveState --value "$unit") == inactive &&
+       $(systemctl show --property=MainPID --value "$unit") == 0 ]] ||
+        die 'runner unit is occupied'
+}
+
+reserve_slot() {
+    local slot
+    if find_slot; then
+        die 'runner name is already reserved'
+    fi
+    for slot in {1..4}; do
+        select_slot "$slot"
+        if [[ ! -e $job && ! -L $job && ! -e $runtime && ! -L $runtime ]]; then
+            check_slot_idle
+            return
+        fi
+    done
+    die 'all guest slots are occupied'
+}
+
+check_cloud_init() {
+    local status rc=0
+    status=$(cloud-init status) || rc=$?
+    [[ $status == 'status: done' ]] || return 1
+    if [[ $rc == 0 ]]; then
+        return 0
+    fi
+    # ConfigDrive may supply deprecated options. Reject all other degraded boots.
+    [[ $rc == 2 ]] || return 1
+    rc=0
+    status=$(cloud-init status --format json) || rc=$?
+    [[ $rc == 2 ]] || return 1
+    python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)
+warnings = d.get("recoverable_errors")
+ok = (d.get("status") == "done" and d.get("extended_status") == "degraded done"
+      and d.get("errors") == [] and isinstance(warnings, dict)
+      and set(warnings) == {"DEPRECATED"} and isinstance(warnings["DEPRECATED"], list)
+      and bool(warnings["DEPRECATED"]))
+sys.exit(0 if ok else 1)
+' <<<"$status"
+}
+
+check_trusted_prerequisites() {
+    stage='trusted guest prerequisite check'
+    local path slot version
+    local pg_root=/opt/stock-ci/pg18/usr
+    local wheels=(/opt/stock-data-ci-wheelhouse/*.whl)
+
+    check_cloud_init || die 'cloud-init is not ready'
+    [[ -x /usr/bin/google-chrome-stable ]] || die 'Chrome is unavailable'
+    [[ -d /opt/stock-ci/rustup && ${#wheels[@]} -gt 0 && -r ${wheels[0]} ]] ||
+        die 'Python wheelhouse or Rust toolchain unavailable'
+
+    for path in python/bin/python3 go/bin/go node/bin/node rust/bin/rustc rust/bin/cargo \
+        toolcache/go/1.26.0/x64/bin/go toolcache/node/22.24.0/x64/bin/node; do
+        [[ -x /opt/stock-ci/$path ]] || die 'trusted guest executable unavailable'
+    done
+    [[ -f $tool_seed/go/1.26.0/x64.complete && -f $tool_seed/node/22.24.0/x64.complete ]] ||
+        die 'Go or Node tool cache marker unavailable'
+
+    for path in createdb initdb pg_config pg_ctl pg_dump pg_isready pg_restore postgres psql; do
+        [[ -x $pg_root/lib/postgresql/18/bin/$path ]] || die 'PostgreSQL 18 tool unavailable'
+    done
+    if ! (cd "$pg_root/share/postgresql/18/extension" &&
+        sha256sum --check --strict --status <<'HASHES'
+1da1dd91302f34c233894ff4325c2e7a50c179ebe5f30221dffef9dfb5d20dfe  pgmq.control
+35917a3c256ff13bbeced16852f92cbbc81531529a7ca611bef4376093d593bf  pgmq--1.13.2.sql
+HASHES
+    ); then
+        die 'PGMQ 1.13.2 checksum failed'
+    fi
+
+    systemctl is-active --quiet docker.service || die 'Docker service is unavailable'
+    local docker_socket=/var/run/docker.sock
+    [[ -S $docker_socket ]] || die 'Docker socket unavailable'
+    local docker=(docker --host "unix://$docker_socket")
+    for slot in {1..4}; do
+        select_slot "$slot"
+        version=$(timeout 2s runuser -u "$account" -- "${docker[@]}" version --format '{{.Server.Version}}') ||
+            die 'runner account cannot access Docker'
+        [[ $version =~ ^[1-9][0-9]*[.] ]] && (( ${version%%.*} >= 25 )) ||
+            die 'Docker server version must be at least 25'
+    done
+    timeout 2s "${docker[@]}" image inspect clickhouse/clickhouse-server:26.8 >/dev/null ||
+        die 'ClickHouse 26.8 image is unavailable'
+    timeout 2s getent ahosts github.com >/dev/null || die 'github.com DNS lookup failed'
+    curl -qfsS --connect-timeout 2 --max-time 4 -o /dev/null https://github.com/ ||
+        die 'github.com HTTPS request failed'
+}
+
+runner_status() {
+    stage='systemd status check'
+    local snapshot key val load='' active='' sub='' result='' pid='' code='' status=''
+    snapshot=$(systemctl show --property=LoadState,ActiveState,SubState,Result,MainPID,ExecMainCode,ExecMainStatus "$unit")
+    while IFS='=' read -r key val; do
+        case $key in
+            LoadState) load=$val ;;
+            ActiveState) active=$val ;;
+            SubState) sub=$val ;;
+            Result) result=$val ;;
+            MainPID) pid=$val ;;
+            ExecMainCode) code=$val ;;
+            ExecMainStatus) status=$val ;;
+        esac
+    done <<< "$snapshot"
+    [[ $load == loaded && -n $active && -n $sub && -n $result &&
+       $pid =~ ^[0-9]+$ && $code =~ ^[0-9]+$ && $status =~ ^[0-9]+$ ]] ||
+        die 'cannot determine runner unit state'
+    if [[ $active:$sub:$result == active:running:success && $pid != 0 ]]; then
+        if [[ -f $job/state/job-started && ! -L $job/state/job-started ]]; then
+            printf 'busy\n'
+        else
+            printf 'running\n'
+        fi
+    elif [[ $active:$sub:$result:$pid:$code:$status == active:exited:success:0:1:0 ]]; then
+        printf 'exited\n'
+    else
+        printf 'failed\n'
+    fi
+}
+
+# Resolve names only inside the lock. An unknown name cannot affect any slot.
+if $trusted; then
+    case $operation in
+        start|status|clean)
+            if find_slot && [[ -f $job/.prepare-lock ]]; then
+                stage='runner preparation lock'
+                if { exec 8<"$job/.prepare-lock"; }; then
+                    flock -w 25 8
+                fi
+            fi
+            # The copy may have failed and removed its reservation.
+            if [[ ! -f $job/name || $(<"$job/name") != "$name" ]]; then
+                case $operation in
+                    start) die 'runner preparation missing or consumed' ;;
+                    status) printf 'failed\n'; exit 0 ;;
+                    clean) printf 'cleaned\n'; exit 0 ;;
+                esac
+            fi
+            ;;
+    esac
+fi
+
+case $operation in
+    capacity)
+        printf '%s\n' "$capacity"
+        ;;
+    ready)
+        check_idle
+        stage='guest prerequisite check'
+        for program in age age-keygen base64 flock pgrep systemctl; do
+            command -v "$program" >/dev/null || die 'required guest tool missing'
+        done
+        [[ -x $seed/bin/Runner.Listener &&
+           -x /usr/local/libexec/spot-ci-runner/run && -x /usr/local/libexec/spot-ci-runner/job-started.sh ]] ||
+            die 'runner seed, scripts or cache unavailable'
+        [[ $(systemctl show --property=LoadState --value spot-ci-runner@probe.service) == loaded ]] ||
+            die 'runner systemd template unavailable'
+        if $trusted; then
+            # Network and Docker checks must not hold up job cleanup.
+            flock -u 9
+            check_trusted_prerequisites
+            stage=lock
+            flock -w 3 9
+            check_idle
+        else
+            [[ -d $cache_dir ]] || die 'runner cache unavailable'
+        fi
+        printf 'ready\n'
+        ;;
+    prepare)
+        if $trusted; then
+            reserve_slot
+            [[ -d $tool_seed ]] || die 'trusted tool cache seed unavailable'
+        else
+            check_idle
+        fi
+        stage='runner directory preparation'
+        # A prepare failure leaves no credentials or partially copied jobs.
+        # The root-owned job directory cannot be replaced by the runner.
+        trap 'rm -rf --one-file-system -- "$runtime" "$job"' EXIT
+        trap 'exit 1' HUP INT TERM
+        mkdir -- "$job" "$runtime"
+        if $trusted; then
+            exec 8>"$job/.prepare-lock"
+            flock 8
+            printf '%s\n' "$name" > "$job/name"
+            # Keep the reservation visible but let other slots copy concurrently.
+            flock -u 9
+            install -d -m 0700 -o "$account" -g "$account" "$job/cache" "$job/tmp" "$job/toolcache"
+            cp -a --reflink=auto -- "$tool_seed/." "$job/toolcache/"
+            chown -hR -- "$account:$account" "$job/toolcache"
+            chmod -R u+rwX -- "$job/toolcache"
+        fi
+        install -d -m 0700 -o "$account" -g "$account" "$job/home" "$job/state" "$job/runner"
+        cp -a --reflink=auto -- "$seed/." "$job/runner/"
+        chown -hR -- "$account:$account" "$job/runner"
+        if $trusted; then
+            chmod 0755 -- "$job"
+        else
+            chmod 0711 -- "$job"
+        fi
+        stage='age key generation'
+        age-keygen -o "$runtime/identity"
+        age-keygen -y "$runtime/identity"
+        trap - EXIT HUP INT TERM
+        ;;
+    start)
+        stage='JIT handoff'
+        [[ -d $job && -f $runtime/identity ]] || die 'runner preparation missing or consumed'
+        # If the guest command is interrupted, remove any material already
+        # written. A controller-side failure also requires VM destruction.
+        trap 'rm -f -- "$runtime/identity" "$runtime/jit"' EXIT
+        trap 'exit 1' HUP INT TERM
+        base64 --decode | age --decrypt -i "$runtime/identity" > "$runtime/jit"
+        rm -f -- "$runtime/identity"
+        [[ -s $runtime/jit ]] || die 'empty JIT handoff'
+        stage='systemd start'
+        systemctl start "$unit" >/dev/null
+        rm -f -- "$runtime/jit"
+        trap - EXIT HUP INT TERM
+        state=$(runner_status)
+        [[ $state != failed ]] || die 'runner failed during startup'
+        printf 'started\n'
+        ;;
+    status)
+        if [[ ! -d $job ]]; then
+            printf 'failed\n'
+        else
+            runner_status
+        fi
+        ;;
+    clean)
+        check_account
+        stage='systemd stop'
+        systemctl stop "$unit" >/dev/null
+        if [[ $(systemctl show --property=ActiveState --value "$unit") == failed ]]; then
+            systemctl reset-failed "$unit"
+        fi
+        stage='systemd stop verification'
+        [[ $(systemctl show --property=ActiveState --value "$unit") == inactive &&
+           $(systemctl show --property=MainPID --value "$unit") == 0 ]] ||
+            die 'runner unit did not stop'
+        check_no_processes
+        stage='runner cleanup'
+        rm -rf --one-file-system -- "$job" "$runtime"
+        if $trusted; then
+            check_slot_idle
+        else
+            check_idle
+        fi
+        printf 'cleaned\n'
+        ;;
+    *)
+        die 'invalid operation'
+        ;;
+esac
