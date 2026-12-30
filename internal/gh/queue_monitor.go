@@ -24,14 +24,22 @@ type queueObservation struct {
 type queueMonitor struct {
 	observed                map[queueJobID]queueObservation
 	nextCheck, lastRecovery time.Time
-	recovered, alerted      bool
+	recovered, alerted      queueJobID
 }
 
 func (m *queueMonitor) observe(now time.Time, jobs map[queueJobID]struct{}, empty bool, interval time.Duration) (id queueJobID, recover, alert bool) {
 	if !empty || len(jobs) == 0 {
 		m.observed = nil
-		m.recovered, m.alerted = false, false
+		m.recovered, m.alerted = queueJobID{}, queueJobID{}
 		return
+	}
+	// A different job can replace a stalled one between two scans.
+	// Preserve the pool cooldown, but retire the old incident.
+	if _, ok := jobs[m.recovered]; !ok {
+		m.recovered = queueJobID{}
+	}
+	if _, ok := jobs[m.alerted]; !ok {
+		m.alerted = queueJobID{}
 	}
 	next := make(map[queueJobID]queueObservation, len(jobs))
 	for job := range jobs {
@@ -49,12 +57,12 @@ func (m *queueMonitor) observe(now time.Time, jobs map[queueJobID]struct{}, empt
 	if id.job == 0 {
 		return
 	}
-	if !m.recovered && (m.lastRecovery.IsZero() || now.Sub(m.lastRecovery) >= queueRecoveryCooldown) {
-		m.lastRecovery, m.recovered = now, true
+	if m.recovered.job == 0 && (m.lastRecovery.IsZero() || now.Sub(m.lastRecovery) >= queueRecoveryCooldown) {
+		m.lastRecovery, m.recovered = now, id
 		return id, true, false
 	}
-	if !m.alerted {
-		m.alerted = true
+	if m.alerted.job == 0 {
+		m.alerted = id
 		return id, false, true
 	}
 	return

@@ -5,9 +5,9 @@ go 1.27.3
 require (
 	filippo.io/age v1.4.0
 	github.com/actions/scaleset v0.5.0
-	github.com/golang-jwt/jwt/v5 v5.3.1
 	github.com/alibabacloud-go/darabonba-openapi/v2 v2.2.7
 	github.com/alibabacloud-go/tea v1.5.4
+	github.com/golang-jwt/jwt/v5 v5.3.1
 	github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/common v1.3.240
 	github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/cvm v1.3.230
 	github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/tat v1.3.219

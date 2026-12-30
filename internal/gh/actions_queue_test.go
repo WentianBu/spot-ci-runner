@@ -204,3 +204,18 @@ func TestQueueAppInstallationTokenCached(t *testing.T) {
 type testJWTProvider struct{}
 
 func (testJWTProvider) Token(context.Context) (string, error) { return "fake-signed-app-jwt", nil }
+
+func TestQueueReplacementKeepsCooldownButCanRecover(t *testing.T) {
+	now := time.Now()
+	var m queueMonitor
+	for n := 0; n <= 15; n++ {
+		job := queueJobID{"team/project", 20, 30}
+		if n >= 4 {
+			job.job++
+		}
+		_, rebuild, alert := m.observe(now.Add(time.Duration(n)*queueInterval), map[queueJobID]struct{}{job: {}}, true, queueInterval)
+		if rebuild != (n == 3 || n == 15) || alert != (n == 7) {
+			t.Fatalf("sample %d: recovery=%t alert=%t", n, rebuild, alert)
+		}
+	}
+}
