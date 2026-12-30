@@ -7,6 +7,7 @@ require (
 	github.com/actions/scaleset v0.5.0
 	github.com/alibabacloud-go/darabonba-openapi/v2 v2.2.7
 	github.com/alibabacloud-go/tea v1.5.4
+	github.com/golang-jwt/jwt/v5 v5.3.1
 	github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/common v1.3.240
 	github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/cvm v1.3.230
 	github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/tat v1.3.219
@@ -22,7 +23,6 @@ require (
 	github.com/aliyun/credentials-go v1.4.15 // indirect
 	github.com/clbanning/mxj/v2 v2.7.0 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
-	github.com/golang-jwt/jwt/v5 v5.3.1 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/gorilla/websocket v1.5.3 // indirect
 	github.com/json-iterator/go v1.1.12 // indirect

@@ -223,3 +223,52 @@ func writeMessage(w http.ResponseWriter, messageID, assigned int, events string)
 		messageID, assigned, events,
 	))
 }
+
+func TestRunRedeliveryAfterAckFailureDoesNotRepeatSuccessfulPartialAcquire(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", pat)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var opens, acquisitions, acknowledgements atomic.Int32
+	c := defaultGroupClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == sessionPath:
+			if opens.Add(1) == 1 {
+				writeSession(w, firstID, r.Host, "first", "token-1", 0)
+			} else {
+				writeSession(w, secondID, r.Host, "second", "token-2", 1)
+			}
+		case r.Method == http.MethodGet && (r.URL.Path == "/queue/first" || r.URL.Path == "/queue/second"):
+			writeMessage(w, 51, 1, `[
+				{"messageType":"JobAvailable","runnerRequestId":12},
+				{"messageType":"JobAvailable","runnerRequestId":11},
+				{"messageType":"JobStarted","runnerRequestId":11,"runnerName":"started-runner"}
+			]`)
+		case r.Method == http.MethodPost && r.URL.Path == setPath+"/17/acquirejobs":
+			acquisitions.Add(1)
+			writeResponse(w, http.StatusOK, `{"count":1,"value":[11]}`)
+		case r.Method == http.MethodDelete && r.URL.Path == "/queue/first/51":
+			acknowledgements.Add(1)
+			writeResponse(w, http.StatusServiceUnavailable, secret)
+		case r.Method == http.MethodDelete && r.URL.Path == "/queue/second/51":
+			acknowledgements.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+			cancel()
+		case r.Method == http.MethodDelete && (r.URL.Path == sessionPath+"/"+firstID || r.URL.Path == sessionPath+"/"+secondID):
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			unexpected(t, w, r)
+		}
+	})
+	starts, freezes := 0, 0
+	err := c.Run(ctx, func(assigned int, started, _ []string) {
+		starts += len(started)
+		if assigned == -1 {
+			freezes++
+		}
+	})
+	if !errors.Is(err, context.Canceled) || opens.Load() != 2 || acquisitions.Load() != 1 || acknowledgements.Load() != 2 ||
+		starts != 1 || freezes != 1 {
+		t.Fatalf("opens=%d acquires=%d acks=%d starts=%d freezes=%d err=%v",
+			opens.Load(), acquisitions.Load(), acknowledgements.Load(), starts, freezes, err)
+	}
+}

@@ -38,6 +38,7 @@
 | `provider` | `tencent` | 可选 `aliyun`。同一池不跨云切换 |
 | `github.url` | 必填 | HTTPS 仓库或组织 URL，不带凭据、查询串或片段 |
 | `github.group` | 默认 Runner Group | 组织共享时使用已授权的组名 |
+| `github.queue_repositories` | 仓库级直接检查注册仓库 | 组织级填入池服务的 `owner/repository` 列表，例如 `[example/stock-data]`。企业级注册不支持队列检查。 |
 | `github.token_env` | `GITHUB_TOKEN` | 存放 PAT 的环境变量名。App 模式省略此字段 |
 | `github.app_id`、`github.installation_id`、`github.private_key_file` | App 模式三项齐全 | 两个正整数 ID 和控制器可读的 RSA PEM 路径，见[鉴权示例](../internal/gh/README.md) |
 | `min_instances` | `0` | 最小机器总数，不能大于上限。正值会保持收费容量，不保证保留同等数量的空闲机器 |
@@ -75,3 +76,8 @@
 | 阿里云 | `ALIBABA_CLOUD_ACCESS_KEY_ID`、`ALIBABA_CLOUD_ACCESS_KEY_SECRET` | `ALIBABA_CLOUD_SECURITY_TOKEN` |
 
 同一进程内每个云后端共享一套云凭据。GitHub 凭据按池设置。需要同一云的多个账号时，分别部署控制器，使用独立配置、数据库和 Scale Set。临时凭据不会自动续期。[环境文件模板](../deploy/controller.env.example) · [部署步骤](deployment.md)
+
+
+### Actions 队列检查权限
+
+队列检查复用池的 PAT 或 GitHub App 安装身份。细粒度 PAT 和 GitHub App 需要对检查范围内的仓库授予 **Actions: Read**，并确保目标仓库已选中或已安装该 App。经典 PAT 访问私有仓库需要 `repo` 权限。既有 Runner 注册和管理权限也需要保留。队列检查权限不足时，监听和扩容仍依赖原有 Scale Set 权限。详见 [GitHub 工作流运行 REST API](https://docs.github.com/en/rest/actions/workflow-runs)及[工作流作业 REST API](https://docs.github.com/en/rest/actions/workflow-jobs)。

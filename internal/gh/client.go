@@ -14,16 +14,18 @@ import (
 	"sync/atomic"
 
 	"github.com/actions/scaleset"
+	"github.com/golang-jwt/jwt/v5"
 )
 
 // Config selects the registration scope, group, and credentials for one pool.
 type Config struct {
-	URL            string `yaml:"url"`
-	Group          string `yaml:"group"`
-	TokenEnv       string `yaml:"token_env"`
-	AppID          int64  `yaml:"app_id"`
-	InstallationID int64  `yaml:"installation_id"`
-	PrivateKeyFile string `yaml:"private_key_file"`
+	URL               string   `yaml:"url"`
+	Group             string   `yaml:"group"`
+	TokenEnv          string   `yaml:"token_env"`
+	AppID             int64    `yaml:"app_id"`
+	InstallationID    int64    `yaml:"installation_id"`
+	PrivateKeyFile    string   `yaml:"private_key_file"`
+	QueueRepositories []string `yaml:"queue_repositories"`
 }
 
 // Client manages a single GitHub Actions runner scale set.
@@ -33,6 +35,7 @@ type Client struct {
 	maxRunners int
 	owner      string
 	running    atomic.Bool
+	queue      *actionsQueue
 }
 
 // New finds or creates the named scale set in the configured runner group.
@@ -50,7 +53,12 @@ func newClient(ctx context.Context, cfg Config, name string, maxRunners int, opt
 	if !ValidRegistrationURL(cfg.URL) {
 		return nil, errors.New("GitHub URL must be an HTTPS organization, repository, or enterprise URL without credentials, query, or fragment")
 	}
-	api, err := authenticatedClient(cfg, options...)
+	repos, err := queueRepositories(cfg)
+	if err != nil {
+		return nil, err
+	}
+	queue := newActionsQueue(cfg, repos, name)
+	api, err := authenticatedClient(cfg, queue, options...)
 	if err != nil {
 		return nil, err
 	}
@@ -68,6 +76,9 @@ func newClient(ctx context.Context, cfg Config, name string, maxRunners int, opt
 		groupID = group.ID
 	}
 
+	if queue != nil {
+		queue.groupID = groupID
+	}
 	set, err := findOrCreateScaleSet(ctx, api, groupID, name)
 	if err != nil {
 		return nil, err
@@ -75,6 +86,7 @@ func newClient(ctx context.Context, cfg Config, name string, maxRunners int, opt
 	api.SetSystemInfo(scaleset.SystemInfo{System: "spot-ci-runner", ScaleSetID: set.ID})
 	return &Client{
 		api:        api,
+		queue:      queue,
 		scaleSetID: set.ID,
 		maxRunners: maxRunners,
 		owner:      "spot-ci-runner-" + rand.Text(),
@@ -100,7 +112,7 @@ func ValidRegistrationURL(raw string) bool {
 	return true
 }
 
-func authenticatedClient(cfg Config, options ...scaleset.HTTPOption) (*scaleset.Client, error) {
+func authenticatedClient(cfg Config, queue *actionsQueue, options ...scaleset.HTTPOption) (*scaleset.Client, error) {
 	info := scaleset.SystemInfo{System: "spot-ci-runner"}
 	if cfg.AppID != 0 || cfg.InstallationID != 0 || cfg.PrivateKeyFile != "" {
 		if cfg.TokenEnv != "" {
@@ -113,15 +125,19 @@ func authenticatedClient(cfg Config, options ...scaleset.HTTPOption) (*scaleset.
 		if err != nil {
 			return nil, errors.New("read GitHub App private_key_file: unable to read the file")
 		}
-		api, err := scaleset.NewClientWithGitHubApp(scaleset.ClientWithGitHubAppConfig{
+		signer, err := jwt.ParseRSAPrivateKeyFromPEM(key)
+		if err != nil {
+			return nil, errors.New("initialize GitHub App authentication: check the RSA private key")
+		}
+		provider := &scaleset.SignerJWTProvider{ClientID: strconv.FormatInt(cfg.AppID, 10), Signer: signer}
+		if queue != nil {
+			queue.jwt = provider
+		}
+		api, err := scaleset.NewClientWithJWTProvider(scaleset.ClientWithJWTProviderConfig{
 			GitHubConfigURL: cfg.URL,
-			GitHubAppAuth: scaleset.GitHubAppAuth{
-				ClientID:       strconv.FormatInt(cfg.AppID, 10),
-				InstallationID: cfg.InstallationID,
-				PrivateKey:     string(key),
-			},
-			SystemInfo: info,
-		}, options...)
+			InstallationID:  cfg.InstallationID,
+			SystemInfo:      info,
+		}, provider, options...)
 		if err != nil {
 			return nil, errors.New("initialize GitHub App authentication: check the URL and RSA private key")
 		}
@@ -135,6 +151,9 @@ func authenticatedClient(cfg Config, options ...scaleset.HTTPOption) (*scaleset.
 	token := strings.TrimSpace(os.Getenv(tokenEnv))
 	if token == "" {
 		return nil, errors.New("GitHub PAT is missing from the configured token environment variable")
+	}
+	if queue != nil {
+		queue.token = token
 	}
 	api, err := scaleset.NewClientWithPersonalAccessToken(scaleset.NewClientWithPersonalAccessTokenConfig{
 		GitHubConfigURL:     cfg.URL,
@@ -232,7 +251,7 @@ func githubError(operation string, err error) error {
 	for _, reason := range []error{
 		context.Canceled, context.DeadlineExceeded,
 		scaleset.RunnerExistsError, scaleset.RunnerNotFoundError, scaleset.JobStillRunningError,
-		scaleset.MessageQueueTokenExpiredError, errInvalidStatistics,
+		scaleset.MessageQueueTokenExpiredError, errInvalidStatistics, errQueueRecovery,
 		scaleset.UnauthorizedError, scaleset.BadRequestError, scaleset.NotFoundError, scaleset.ConflictError,
 	} {
 		if errors.Is(err, reason) {
