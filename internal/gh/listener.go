@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log/slog"
 	rand "math/rand/v2"
+	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/actions/scaleset"
@@ -34,6 +36,9 @@ func (c *Client) Run(ctx context.Context, update func(assigned int, started, com
 
 	frozen := false
 	backoff := minReconnectDelay
+	var monitor queueMonitor
+	var pending handledBatch
+	var sessionNumber int
 	for ctx.Err() == nil {
 		operation := "open GitHub scale set session"
 		openCtx, cancel := context.WithTimeout(ctx, sessionOpenTimeout)
@@ -41,22 +46,48 @@ func (c *Client) Run(ctx context.Context, update func(assigned int, started, com
 		cancel()
 		if err == nil && ctx.Err() == nil {
 			operation = "listen for GitHub scale set jobs"
+			sessionNumber++
+			log := slog.With("scale_set_id", c.scaleSetID, "listener_session", sessionNumber)
+			pollCtx, stopPoll := context.WithCancelCause(ctx)
+			var active atomic.Bool
+			monitorDone := make(chan struct{})
+			if c.queue == nil || c.maxRunners == 0 {
+				close(monitorDone)
+			} else {
+				go func() {
+					defer close(monitorDone)
+					c.checkQueue(pollCtx, &monitor, &active, stopPoll)
+				}()
+			}
+			queue := &listenerSession{
+				MessageSessionClient: session, pollCtx: pollCtx, pending: &pending, log: log,
+			}
 			scaler := &jobScaler{
 				client:  c,
 				session: session,
+				log:     log,
+				pending: &pending,
+				active:  &active,
 				update: func(assigned int, started, completed []string) {
 					frozen = false
 					update(assigned, started, completed)
 				},
 			}
-			l, listenErr := listener.New(listenerSession{session}, listener.Config{
+			l, listenErr := listener.New(queue, listener.Config{
 				ScaleSetID: c.scaleSetID,
 				MaxRunners: c.maxRunners,
 			})
 			if listenErr == nil {
 				listenErr = l.Run(ctx, scaler)
 			}
+			stopPoll(nil)
+			<-monitorDone
 			err = listenErr
+			if errors.Is(context.Cause(pollCtx), errQueueRecovery) {
+				err = errors.Join(errQueueRecovery, listenErr)
+			} else {
+				monitor.observed = nil
+			}
 			if scaler.polled {
 				backoff = minReconnectDelay
 			}
@@ -108,19 +139,41 @@ func (c *Client) closeSession(ctx context.Context, session *scaleset.MessageSess
 
 type listenerSession struct {
 	*scaleset.MessageSessionClient
+	pollCtx context.Context
+	pending *handledBatch
+	log     *slog.Logger
 }
 
-func (s listenerSession) GetMessage(ctx context.Context, lastID, capacity int) (*scaleset.RunnerScaleSetMessage, error) {
+func (s listenerSession) GetMessage(_ context.Context, lastID, capacity int) (*scaleset.RunnerScaleSetMessage, error) {
 	// Let Run freeze scaling on a failed poll before waiting to retry. The
 	// SDK still refreshes expired queue credentials and retries with them.
-	return s.MessageSessionClient.GetMessage(withoutRetries(ctx), lastID, capacity)
+	if err := context.Cause(s.pollCtx); err != nil {
+		return nil, err
+	}
+	return s.MessageSessionClient.GetMessage(withoutRetries(s.pollCtx), lastID, capacity)
 }
 
 func (s listenerSession) DeleteMessage(ctx context.Context, id int) error {
 	// The SDK listener acknowledges handled batches with cancellation removed.
 	ctx, cancel := context.WithTimeout(ctx, sessionOperationTimeout)
 	defer cancel()
-	return s.MessageSessionClient.DeleteMessage(withoutRetries(ctx), id)
+	err := s.MessageSessionClient.DeleteMessage(withoutRetries(ctx), id)
+	if err != nil {
+		s.log.Warn("GitHub scale set message acknowledgement failed", "message_id", id, "error", githubError("acknowledge message", err))
+	} else {
+		s.log.Info("GitHub scale set message acknowledged", "message_id", id)
+		*s.pending = handledBatch{}
+	}
+	return err
+}
+
+// The SDK processes one batch at a time. Retain a successfully handled but
+// unacknowledged batch across reconnects, including a successful partial acquire.
+type handledBatch struct {
+	valid, acquired, delivered bool
+	id                         int
+	offered                    []int64
+	started, completed         []string
 }
 
 type jobScaler struct {
@@ -129,6 +182,9 @@ type jobScaler struct {
 	update   func(assigned int, started, completed []string)
 	assigned int
 	polled   bool
+	pending  *handledBatch
+	log      *slog.Logger
+	active   *atomic.Bool
 }
 
 func (s *jobScaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage) error {
@@ -142,62 +198,125 @@ func (s *jobScaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessa
 		return err
 	}
 
-	if s.client.maxRunners > 0 && len(msg.JobAvailableMessages) > 0 {
-		// The service enforces the capacity sent with the poll. A successful
-		// acquire may return only a subset and never supplies a demand count.
-		ids := make([]int64, 0, len(msg.JobAvailableMessages))
-		seen := make(map[int64]struct{}, len(msg.JobAvailableMessages))
+	if msg.MessageID == listener.InitialMessageID {
+		s.update(s.assigned, nil, nil)
+		return nil
+	}
+
+	var ids []int64
+	if s.client.maxRunners > 0 {
+		seen := make(map[int64]bool, len(msg.JobAvailableMessages))
 		for _, job := range msg.JobAvailableMessages {
-			if job == nil || job.RunnerRequestID <= 0 {
-				continue
-			}
-			if _, duplicate := seen[job.RunnerRequestID]; !duplicate {
+			if job != nil && job.RunnerRequestID > 0 && !seen[job.RunnerRequestID] {
 				ids = append(ids, job.RunnerRequestID)
-				seen[job.RunnerRequestID] = struct{}{}
+				seen[job.RunnerRequestID] = true
 			}
 		}
-		if len(ids) > 0 {
-			acquireCtx, cancel := context.WithTimeout(ctx, sessionOperationTimeout)
-			_, err := s.session.AcquireJobs(withoutRetries(acquireCtx), ids)
-			cancel()
-			if err != nil {
-				return fmt.Errorf("acquire offered jobs: %w", err)
-			}
+	}
+	slices.Sort(ids)
+	batch := s.pending
+	if !batch.valid || batch.id != msg.MessageID || !slices.Equal(batch.offered, ids) {
+		*batch = handledBatch{valid: true, id: msg.MessageID, offered: ids}
+	}
+	if len(ids) > 0 || len(msg.JobAssignedMessages) > 0 || len(msg.JobStartedMessages) > 0 {
+		s.active.Store(true)
+	}
+	log := s.log.With("message_id", msg.MessageID)
+	for _, job := range msg.JobAvailableMessages {
+		if job != nil {
+			logJob(log, "available", job.JobMessageBase)
 		}
+	}
+	if len(ids) > 0 && !batch.acquired {
+		log.Info("GitHub scale set acquire requested", "request_ids", ids)
+		acquireCtx, cancel := context.WithTimeout(ctx, sessionOperationTimeout)
+		accepted, err := s.session.AcquireJobs(withoutRetries(acquireCtx), ids)
+		cancel()
+		if err != nil {
+			log.Warn("GitHub scale set acquire failed", "request_ids", ids, "error", githubError("acquire jobs", err))
+			return fmt.Errorf("acquire offered jobs: %w", err)
+		}
+		batch.acquired = true
+		outcome := "full"
+		if len(accepted) != len(ids) {
+			outcome = "partial"
+		}
+		log.Info("GitHub scale set acquire returned", "request_ids", ids, "acquired_ids", accepted, "outcome", outcome)
+	} else if len(ids) > 0 {
+		log.Info("GitHub scale set acquire already handled", "request_ids", ids)
 	}
 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	var started, completed []string
+	for _, job := range msg.JobAssignedMessages {
+		if job != nil {
+			logJob(log, "assigned", job.JobMessageBase)
+		}
+	}
 	for _, job := range msg.JobStartedMessages {
-		if job != nil && job.RunnerName != "" {
+		if job == nil {
+			continue
+		}
+		logJob(log, "started", job.JobMessageBase)
+		if job.RunnerName != "" {
 			started = append(started, job.RunnerName)
 		}
 	}
 	for _, job := range msg.JobCompletedMessages {
-		if job != nil && job.RunnerName != "" {
+		if job == nil {
+			continue
+		}
+		event := "completed"
+		if job.Result == "canceled" || job.Result == "cancelled" {
+			event = "canceled"
+		}
+		logJob(log, event, job.JobMessageBase)
+		if job.RunnerName != "" {
 			completed = append(completed, job.RunnerName)
 		}
 	}
-	s.update(s.assigned, started, completed)
-	s.polled = s.polled || msg.MessageID != listener.InitialMessageID
+	if batch.delivered && slices.Equal(batch.started, started) && slices.Equal(batch.completed, completed) {
+		s.update(s.assigned, nil, nil)
+	} else {
+		batch.started, batch.completed = slices.Clone(started), slices.Clone(completed)
+		batch.delivered = true
+		s.update(s.assigned, started, completed)
+	}
+	s.polled = true
 	return nil
 }
 
-func (s *jobScaler) refreshStats(ctx context.Context) error {
-	// An idle poll carries no statistics. A refresh also catches demand
-	// changes that happened after the previous message's job acquisition.
+func logJob(log *slog.Logger, event string, job scaleset.JobMessageBase) {
+	log.Info("GitHub scale set job", "event", event, "request_id", job.RunnerRequestID, "run_id", job.WorkflowRunID)
+}
+
+func (c *Client) readStats(ctx context.Context) (*scaleset.RunnerScaleSetStatistic, error) {
 	refreshCtx, cancel := context.WithTimeout(ctx, sessionOperationTimeout)
 	defer cancel()
-	set, err := s.client.api.GetRunnerScaleSetByID(withoutRetries(refreshCtx), s.client.scaleSetID)
+	set, err := c.api.GetRunnerScaleSetByID(withoutRetries(refreshCtx), c.scaleSetID)
+	if err != nil {
+		return nil, &queueStatsError{err}
+	}
+	if set == nil || set.ID != c.scaleSetID || set.Statistics == nil {
+		return nil, &queueStatsError{errInvalidStatistics}
+	}
+	stats := set.Statistics
+	if stats.TotalAvailableJobs < 0 || stats.TotalAcquiredJobs < 0 || stats.TotalAssignedJobs < 0 || stats.TotalRunningJobs < 0 {
+		return nil, &queueStatsError{errInvalidStatistics}
+	}
+	return stats, nil
+}
+
+func (s *jobScaler) refreshStats(ctx context.Context) error {
+	// An idle poll carries no statistics. A refresh catches demand changes
+	// that happened after the previous message's job acquisition.
+	stats, err := s.client.readStats(ctx)
 	if err != nil {
 		return fmt.Errorf("refresh GitHub scale set statistics: %w", err)
 	}
-	if set == nil || set.ID != s.client.scaleSetID {
-		return errInvalidStatistics
-	}
-	if err := s.recordStats(set.Statistics); err != nil {
+	if err := s.recordStats(stats); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -214,6 +333,9 @@ func (s *jobScaler) recordStats(stats *scaleset.RunnerScaleSetStatistic) error {
 			return errInvalidStatistics
 		}
 		s.assigned = stats.TotalAssignedJobs
+		if !noScaleSetJobs(stats) {
+			s.active.Store(true)
+		}
 	}
 	return nil
 }

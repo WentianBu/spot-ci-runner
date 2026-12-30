@@ -82,6 +82,9 @@ func (p *Pool) validate() error {
 	if !gh.ValidRegistrationURL(g.URL) {
 		return errors.New("github.url must be an HTTPS organization or repository URL")
 	}
+	if err := gh.ValidateQueueRepositories(g); err != nil {
+		return err
+	}
 	if g.AppID != 0 || g.InstallationID != 0 || g.PrivateKeyFile != "" {
 		if g.TokenEnv != "" || g.AppID <= 0 || g.InstallationID <= 0 || g.PrivateKeyFile == "" {
 			return errors.New("choose token_env or a complete GitHub App configuration")
